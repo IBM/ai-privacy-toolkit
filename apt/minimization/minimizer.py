@@ -118,6 +118,7 @@ class GeneralizeToRepresentative(BaseEstimator, MetaEstimatorMixin, TransformerM
         self._categorical_values = {}
         self._dt = None
         self._features = None
+        self._integer_feature_indexes = {}
         self._level = 0
         if cells:
             self._calculate_generalizations()
@@ -185,11 +186,14 @@ class GeneralizeToRepresentative(BaseEstimator, MetaEstimatorMixin, TransformerM
         """
         Return the generalizations derived from the model and test data.
 
+        Feature indexes that were supplied as integers (for example, the implicit column indexes of a numpy array)
+        are returned as integer keys. String feature names are returned unchanged.
+
         :return: generalizations object. Contains 3 sections: 'ranges' that contains ranges for numerical features,
                  'categories' that contains sub-groups of categories for categorical features, and
                  'untouched' that contains the features that could not be generalized.
         """
-        return self._generalizations
+        return self._restore_feature_indexes(self._generalizations)
 
     @property
     def ncp(self):
@@ -201,6 +205,93 @@ class GeneralizeToRepresentative(BaseEstimator, MetaEstimatorMixin, TransformerM
         transform call, and a score based on global generalizations.
         """
         return self._ncp_scores
+
+    @staticmethod
+    def _is_integer_feature(feature):
+        """
+        Return whether a feature name is an integer index. Booleans are not considered indexes.
+
+        :param feature: Feature name to check.
+        :return: True if the feature name is an integer, False otherwise.
+        """
+        return isinstance(feature, (int, np.integer)) and not isinstance(feature, (bool, np.bool_))
+
+    def _set_fitting_features(self, features):
+        """
+        Normalize feature names for internal use and remember which ones were supplied as integer indexes.
+
+        Internal processing uses string feature names so that pandas and scikit-learn encoders behave consistently.
+        Integer indexes are converted back to integers when generalizations or transformed pandas data are returned.
+
+        :param features: The original feature names, in the order in which they appear in the data.
+        :type features: list of strings or integers
+        """
+        self._features = []
+        self._integer_feature_indexes = {}
+        seen_features = set()
+        for feature in features:
+            if self._is_integer_feature(feature):
+                internal_name = str(feature)
+                self._integer_feature_indexes[internal_name] = int(feature)
+            else:
+                internal_name = feature
+            if internal_name in seen_features:
+                raise ValueError("Feature names must be unique after converting integer indexes to strings: "
+                                 "duplicate feature '%s'; integer and string feature names may not collide."
+                                 % internal_name)
+            seen_features.add(internal_name)
+            self._features.append(internal_name)
+
+    def _restore_feature_indexes(self, generalizations):
+        """
+        Convert internal string feature names back to their original integer indexes in a generalizations object.
+
+        :param generalizations: Generalizations object using internal (string) feature names.
+        :type generalizations: dict
+        :return: Generalizations object using the original feature names. If no integer indexes were used, the input
+                 object is returned unchanged.
+        :rtype: dict
+        """
+        if not self._integer_feature_indexes:
+            return generalizations
+        restored = {}
+        for section, content in generalizations.items():
+            if isinstance(content, dict):
+                restored[section] = {self._integer_feature_indexes.get(feature, feature): value
+                                     for feature, value in content.items()}
+            elif isinstance(content, list):
+                restored[section] = [self._integer_feature_indexes.get(feature, feature) for feature in content]
+            else:
+                restored[section] = content
+        return restored
+
+    def _restore_dataframe_feature_indexes(self, data):
+        """
+        Convert internal string feature names back to integer indexes in the columns of a pandas DataFrame.
+
+        :param data: Data to restore. Non-DataFrame values are returned unchanged.
+        :return: DataFrame with original integer feature indexes in place of their internal string names.
+        """
+        if not self._integer_feature_indexes or not isinstance(data, pd.DataFrame):
+            return data
+        return data.rename(columns={internal_name: index
+                                    for internal_name, index in self._integer_feature_indexes.items()
+                                    if internal_name in data.columns})
+
+    def _internal_feature_names(self, feature_names):
+        """
+        Convert integer feature names to their internal string names when they were used during fit.
+
+        :param feature_names: Feature names from a dataset supplied to calculate_ncp.
+        :return: Feature names using the internal string representation where applicable.
+        """
+        if not self._integer_feature_indexes:
+            return list(feature_names)
+        internal_names = []
+        for feature in feature_names:
+            internal_name = str(feature) if self._is_integer_feature(feature) else feature
+            internal_names.append(internal_name if internal_name in self._integer_feature_indexes else feature)
+        return internal_names
 
     def fit_transform(self, X: Optional[DATA_PANDAS_NUMPY_TYPE] = None, y: Optional[DATA_PANDAS_NUMPY_TYPE] = None,
                       features_names: Optional[list] = None, dataset: Optional[ArrayDataset] = None):
@@ -214,7 +305,7 @@ class GeneralizeToRepresentative(BaseEstimator, MetaEstimatorMixin, TransformerM
         :type y: array-like, shape (n_samples,), optional
         :param features_names: The feature names, in the order that they appear in the data. Can be provided when
                                passing the data as ``X`` and ``y``
-        :type features_names: list of strings, optional
+        :type features_names: list of strings or integers, optional
         :param dataset: Data wrapper containing the training input samples and the predictions of the original model
                         on the training data. Either ``X``, ``y`` OR ``dataset`` need to be provided, not both.
         :type dataset: `ArrayDataset`, optional
@@ -238,7 +329,7 @@ class GeneralizeToRepresentative(BaseEstimator, MetaEstimatorMixin, TransformerM
         :type y: array-like, shape (n_samples,), optional
         :param features_names: The feature names, in the order that they appear in the data. Should be provided when
                                passing the data as ``X`` as a numpy array
-        :type features_names: list of strings, optional
+        :type features_names: list of strings or integers, optional
         :param dataset: Data wrapper containing the training input samples and the predictions of the original model
                         on the training data. Either ``X``, ``y`` OR ``dataset`` need to be provided, not both.
         :type dataset: `ArrayDataset`, optional
@@ -261,15 +352,22 @@ class GeneralizeToRepresentative(BaseEstimator, MetaEstimatorMixin, TransformerM
 
         if dataset and dataset.features_names:
             self._features = dataset.features_names
+            self._integer_feature_indexes = {}
         # if features is None, use numbers instead of names
         elif self._n_features != 0:
             self._features = [str(i) for i in range(self._n_features)]
+            self._integer_feature_indexes = {}
         else:
             self._features = None
 
         # Going to fit
         # (currently not dealing with option to fit with only X and y and no estimator)
         if self.estimator and dataset and dataset.get_samples() is not None and dataset.get_labels() is not None:
+            if dataset.features_names:
+                original_features = list(dataset.features_names)
+            else:
+                original_features = list(range(self._n_features))
+            self._set_fitting_features(original_features)
             x = pd.DataFrame(dataset.get_samples(), columns=self._features)
             if not self.features_to_minimize:
                 self.features_to_minimize = self._features
@@ -284,6 +382,11 @@ class GeneralizeToRepresentative(BaseEstimator, MetaEstimatorMixin, TransformerM
                         raise ValueError('features in slices should be a subset of features names')
                     temp_list.append(new_slice)
                 self.feature_slices = temp_list
+                self.all_one_hot_features = {feature for encoded in self.feature_slices for feature in encoded}
+            else:
+                self.all_one_hot_features = set()
+            self.categorical_features = [str(feature) if self._is_integer_feature(feature) else feature
+                                         for feature in self.categorical_features]
             x_qi = x.loc[:, self.features_to_minimize]
 
             # divide dataset into train and test
@@ -422,7 +525,7 @@ class GeneralizeToRepresentative(BaseEstimator, MetaEstimatorMixin, TransformerM
         :type X: {array-like, sparse matrix}, shape (n_samples, n_features), optional
         :param features_names: The feature names, in the order that they appear in the data. Should be provided when
                                passing the data as ``X`` as a numpy array
-        :type features_names: list of strings, optional
+        :type features_names: list of strings or integers, optional
         :param dataset: Data wrapper containing the training input samples and the predictions of the original model
                         on the training data. Either ``X`` OR ``dataset`` need to be provided, not both.
         :type dataset: `ArrayDataset`, optional
@@ -435,7 +538,7 @@ class GeneralizeToRepresentative(BaseEstimator, MetaEstimatorMixin, TransformerM
         transformed = self._inner_transform(X, features_names, dataset)
         transformed_dataset = ArrayDataset(transformed, features_names=self._features)
         self._ncp_scores.transform_score = self.calculate_ncp(transformed_dataset)
-        return transformed
+        return self._restore_dataframe_feature_indexes(transformed)
 
     def calculate_ncp(self, samples: ArrayDataset):
         """
@@ -452,9 +555,12 @@ class GeneralizeToRepresentative(BaseEstimator, MetaEstimatorMixin, TransformerM
         """
         if not samples.features_names:
             raise ValueError('features_names should be set in input ArrayDataset.')
-        samples_pd = pd.DataFrame(samples.get_samples(), columns=samples.features_names)
         if self._features is None:
             self._features = samples.features_names
+            sample_features = samples.features_names
+        else:
+            sample_features = self._internal_feature_names(samples.features_names)
+        samples_pd = pd.DataFrame(samples.get_samples(), columns=sample_features)
         if self._feature_data is None:
             self._feature_data = self._get_feature_data(samples_pd)
         total_samples = samples_pd.shape[0]
@@ -475,7 +581,7 @@ class GeneralizeToRepresentative(BaseEstimator, MetaEstimatorMixin, TransformerM
                 ncp += self._calc_ncp_for_generalization(generalizations[cell['id']], range_counts, category_counts,
                                                          total_samples)
         else:  # use generalizations
-            generalizations = self.generalizations
+            generalizations = self._generalizations
             range_counts = self._find_range_counts(samples_pd, generalizations['ranges'])
             category_counts = self._find_category_counts(samples_pd, generalizations['categories'])
             ncp = self._calc_ncp_for_generalization(generalizations, range_counts, category_counts, total_samples)
@@ -971,7 +1077,7 @@ class GeneralizeToRepresentative(BaseEstimator, MetaEstimatorMixin, TransformerM
             generalized = self._generalize_from_tree(data, data_prepared, nodes, self.cells,
                                                      self._cells_by_id)
         else:
-            generalized = self._generalize_from_generalizations(data, self.generalizations)
+            generalized = self._generalize_from_generalizations(data, self._generalizations)
         return generalized
 
     @staticmethod
@@ -1030,7 +1136,7 @@ class GeneralizeToRepresentative(BaseEstimator, MetaEstimatorMixin, TransformerM
         total = prepared_data.size
         range_min = sys.float_info.max
         remove_feature = None
-        categories = self.generalizations['categories']
+        categories = self._generalizations['categories']
         category_counts = self._find_category_counts(original_data, categories)
 
         for feature in ranges.keys():
@@ -1051,7 +1157,7 @@ class GeneralizeToRepresentative(BaseEstimator, MetaEstimatorMixin, TransformerM
                     remove_feature = feature
 
         for feature in categories.keys():
-            if feature not in self.generalizations['untouched']:
+            if feature not in self._generalizations['untouched']:
                 if generalize_using_transform:
                     feature_ncp = self._calculate_ncp_for_feature_from_cells(feature, feature_data, original_data)
                 else:
@@ -1370,7 +1476,7 @@ class GeneralizeToRepresentative(BaseEstimator, MetaEstimatorMixin, TransformerM
         for feature in to_remove:
             del generalizations['categories'][feature]
 
-    @staticmethod
-    def _calculate_accuracy(generalized, y_test, estimator, encoder):
+    def _calculate_accuracy(self, generalized, y_test, estimator, encoder):
+        generalized = self._restore_dataframe_feature_indexes(generalized)
         generalized_data = encoder.transform(generalized) if encoder else generalized
         return estimator.score(ArrayDataset(generalized_data, y_test))
