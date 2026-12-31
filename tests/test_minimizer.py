@@ -746,7 +746,7 @@ def test_regression(diabetes_dataset):
 
 
 def test_x_y():
-    features = ['0', '1', '2']
+    features = [0, 1, 2]
     x = np.array([[23, 165, 70],
                   [45, 158, 67],
                   [56, 123, 65],
@@ -774,7 +774,7 @@ def test_x_y():
     gen.fit(X=x, y=predictions)
     transformed = gen.transform(x)
     gener = gen.generalizations
-    expected_generalizations = {'ranges': {'0': [], '2': [67.5]}, 'categories': {}, 'untouched': ['1']}
+    expected_generalizations = {'ranges': {0: [], 2: [67.5]}, 'categories': {}, 'untouched': [1]}
     compare_generalizations(gener, expected_generalizations)
     assert ((np.delete(transformed, [0, 2], axis=1) == np.delete(x, [0, 2], axis=1)).all())
     check_features(features, expected_generalizations, transformed, x)
@@ -783,6 +783,92 @@ def test_x_y():
 
     rel_accuracy = model.score(ArrayDataset(transformed, predictions))
     assert ((rel_accuracy >= target_accuracy) or (target_accuracy - rel_accuracy) <= ACCURACY_DIFF)
+
+
+def test_minimizer_integer_feature_indexes_numpy(data_three_features):
+    x, y, _ = data_three_features
+    base_est = DecisionTreeClassifier(random_state=0, min_samples_split=2, min_samples_leaf=1)
+    model = SklearnClassifier(base_est, CLASSIFIER_SINGLE_OUTPUT_CLASS_PROBABILITIES)
+    model.fit(ArrayDataset(x, y))
+    predictions = model.predict(ArrayDataset(x))
+    if predictions.shape[1] > 1:
+        predictions = np.argmax(predictions, axis=1)
+
+    target_accuracy = 0.5
+    gen = GeneralizeToRepresentative(model, target_accuracy=target_accuracy, features_to_minimize=[0, 2])
+    gen.fit(dataset=ArrayDataset(x, predictions))
+    transformed = gen.transform(dataset=ArrayDataset(x))
+    gener = gen.generalizations
+    expected_generalizations = {'ranges': {0: [], 2: [67.5]}, 'categories': {}, 'untouched': [1]}
+    compare_generalizations(gener, expected_generalizations)
+    for section in ['ranges', 'categories', 'category_representatives', 'range_representatives']:
+        assert all(isinstance(key, int) for key in gener[section].keys())
+    assert all(isinstance(feature, int) for feature in gener['untouched'])
+
+    rel_accuracy = model.score(ArrayDataset(transformed, predictions))
+    assert ((rel_accuracy >= target_accuracy) or (target_accuracy - rel_accuracy) <= ACCURACY_DIFF)
+
+
+def test_minimizer_string_feature_names_remain_strings(data_three_features):
+    x, y, features = data_three_features
+    base_est = DecisionTreeClassifier(random_state=0, min_samples_split=2, min_samples_leaf=1)
+    model = SklearnClassifier(base_est, CLASSIFIER_SINGLE_OUTPUT_CLASS_PROBABILITIES)
+    model.fit(ArrayDataset(x, y))
+    predictions = model.predict(ArrayDataset(x))
+    if predictions.shape[1] > 1:
+        predictions = np.argmax(predictions, axis=1)
+
+    target_accuracy = 0.5
+    gen = GeneralizeToRepresentative(model, target_accuracy=target_accuracy,
+                                     features_to_minimize=['age', 'weight'])
+    gen.fit(dataset=ArrayDataset(x, predictions, features_names=features))
+    gener = gen.generalizations
+    expected_generalizations = {'ranges': {'age': [], 'weight': [67.5]}, 'categories': {},
+                                'untouched': ['height']}
+    compare_generalizations(gener, expected_generalizations)
+    for section in ['ranges', 'categories', 'category_representatives', 'range_representatives']:
+        assert all(isinstance(key, str) for key in gener[section].keys())
+    assert all(isinstance(feature, str) for feature in gener['untouched'])
+
+
+@pytest.mark.parametrize("columns, qi, expected_generalizations", [
+    ([0, 1, 2], [0, 2], {'ranges': {0: [], 2: [67.5]}, 'categories': {}, 'untouched': [1]}),
+    ([10, 'height', 30], [10, 30], {'ranges': {10: [], 30: [67.5]}, 'categories': {},
+                                    'untouched': ['height']}),
+])
+def test_minimizer_pandas_integer_and_mixed_feature_indexes(
+        data_three_features, columns, qi, expected_generalizations):
+    x, y, _ = data_three_features
+    x_pd = pd.DataFrame(x, columns=columns)
+    base_est = DecisionTreeClassifier(random_state=0, min_samples_split=2, min_samples_leaf=1)
+    model = SklearnClassifier(base_est, CLASSIFIER_SINGLE_OUTPUT_CLASS_PROBABILITIES)
+    model.fit(ArrayDataset(x, y))
+    predictions = model.predict(ArrayDataset(x))
+    if predictions.shape[1] > 1:
+        predictions = np.argmax(predictions, axis=1)
+
+    gen = GeneralizeToRepresentative(model, target_accuracy=0.5, features_to_minimize=qi)
+    gen.fit(dataset=ArrayDataset(x_pd, predictions))
+    transformed = gen.transform(dataset=ArrayDataset(x_pd))
+    gener = gen.generalizations
+    compare_generalizations(gener, expected_generalizations)
+    assert all(isinstance(key, int) for key in gener['ranges'].keys())
+    assert list(transformed.columns) == columns
+
+
+def test_minimizer_rejects_ambiguous_integer_and_string_feature_indexes(data_three_features):
+    x, y, _ = data_three_features
+    x_pd = pd.DataFrame(x, columns=[0, '0', 2])
+    base_est = DecisionTreeClassifier(random_state=0, min_samples_split=2, min_samples_leaf=1)
+    model = SklearnClassifier(base_est, CLASSIFIER_SINGLE_OUTPUT_CLASS_PROBABILITIES)
+    model.fit(ArrayDataset(x, y))
+    predictions = model.predict(ArrayDataset(x))
+    if predictions.shape[1] > 1:
+        predictions = np.argmax(predictions, axis=1)
+
+    gen = GeneralizeToRepresentative(model, target_accuracy=0.5, features_to_minimize=[0, 2])
+    with pytest.raises(ValueError, match='Feature names must be unique'):
+        gen.fit(dataset=ArrayDataset(x_pd, predictions))
 
 
 def test_x_y_features_names():
@@ -859,6 +945,38 @@ def test_BaseEstimator_classification(data_five_features):
     check_features(features, expected_generalizations, transformed, x, True)
     ncp = gen.ncp.transform_score
     check_ncp(ncp, expected_generalizations)
+
+    rel_accuracy = model.score(preprocessor.transform(transformed), predictions)
+    assert ((rel_accuracy >= target_accuracy) or (target_accuracy - rel_accuracy) <= ACCURACY_DIFF)
+
+
+def test_minimizer_integer_categorical_feature_indexes(data_five_features):
+    x, y, features = data_five_features
+    column_indexes = list(range(len(features)))
+    x = pd.DataFrame(x, columns=column_indexes)
+    feature_names = [0, 1, 2, 3, 4]
+    numeric_features = feature_names[:3]
+    categorical_features = feature_names[3:]
+    preprocessor, encoded = create_encoder(numeric_features, categorical_features, x)
+    base_est = DecisionTreeClassifier(random_state=0, min_samples_split=2, min_samples_leaf=1)
+    model = base_est
+    model.fit(encoded, y)
+    predictions = model.predict(encoded)
+
+    target_accuracy = 0.5
+    gen = GeneralizeToRepresentative(model, target_accuracy=target_accuracy,
+                                     categorical_features=categorical_features,
+                                     features_to_minimize=[0, 2, 4], encoder=preprocessor)
+    gen.fit(dataset=ArrayDataset(x, predictions))
+    transformed = gen.transform(dataset=ArrayDataset(x))
+    gener = gen.generalizations
+    expected_generalizations = {'ranges': {0: [], 2: [47.0]}, 'categories': {4: [['bb', 'aa']]},
+                                'untouched': [1, 3]}
+    compare_generalizations(gener, expected_generalizations)
+    for section in ['ranges', 'categories', 'category_representatives', 'range_representatives']:
+        assert all(isinstance(key, int) for key in gener[section].keys())
+    assert all(isinstance(feature, int) for feature in gener['untouched'])
+    assert list(transformed.columns) == column_indexes
 
     rel_accuracy = model.score(preprocessor.transform(transformed), predictions)
     assert ((rel_accuracy >= target_accuracy) or (target_accuracy - rel_accuracy) <= ACCURACY_DIFF)
@@ -941,7 +1059,7 @@ def test_minimizer_ndarray_one_hot():
     model.fit(x_train, y_train)
     predictions = model.predict(x_train)
 
-    features = ['0', '1', '2', '3']
+    features = [0, 1, 2, 3]
     QI = [0, 1, 2]
     QI_slices = [[1, 2]]
     target_accuracy = 0.7
@@ -951,8 +1069,8 @@ def test_minimizer_ndarray_one_hot():
     transformed = gen.transform(dataset=ArrayDataset(x_train))
     gener = gen.generalizations
     expected_generalizations = {'categories': {}, 'category_representatives': {},
-                                'range_representatives': {'0': [34.5]},
-                                'ranges': {'0': [34.5]}, 'untouched': ['3', '1', '2']}
+                                'range_representatives': {0: [34.5]},
+                                'ranges': {0: [34.5]}, 'untouched': [3, 1, 2]}
 
     compare_generalizations(gener, expected_generalizations)
 
@@ -986,7 +1104,7 @@ def test_minimizer_ndarray_one_hot_single_value():
     model.fit(x_train, y_train)
     predictions = model.predict(x_train)
 
-    features = ['0', '1', '2', '3', '4']
+    features = [0, 1, 2, 3, 4]
     QI = [0, 1, 2, 3]
     QI_slices = [[1, 2, 3]]
     target_accuracy = 0.7
@@ -996,8 +1114,8 @@ def test_minimizer_ndarray_one_hot_single_value():
     transformed = gen.transform(dataset=ArrayDataset(x_train))
     gener = gen.generalizations
     expected_generalizations = {'categories': {}, 'category_representatives': {},
-                                'range_representatives': {'0': [34.5]}, 'ranges': {'0': [34.5]},
-                                'untouched': ['4', '1', '2', '3']}
+                                'range_representatives': {0: [34.5]}, 'ranges': {0: [34.5]},
+                                'untouched': [4, 1, 2, 3]}
 
     compare_generalizations(gener, expected_generalizations)
 
@@ -1031,7 +1149,7 @@ def test_minimizer_ndarray_one_hot_gen():
     model.fit(x_train, y_train)
     predictions = model.predict(x_train)
 
-    features = ['0', '1', '2', '3']
+    features = [0, 1, 2, 3]
     QI = [0, 1, 2]
     QI_slices = [[1, 2]]
     target_accuracy = 0.2
@@ -1040,9 +1158,9 @@ def test_minimizer_ndarray_one_hot_gen():
     gen.fit(dataset=ArrayDataset(x_train, predictions))
     transformed = gen.transform(dataset=ArrayDataset(x_train))
     gener = gen.generalizations
-    expected_generalizations = {'categories': {'1': [[0, 1]], '2': [[0, 1]]},
-                                'category_representatives': {'1': [0], '2': [1]},
-                                'range_representatives': {'0': []}, 'ranges': {'0': []}, 'untouched': ['3']}
+    expected_generalizations = {'categories': {1: [[0, 1]], 2: [[0, 1]]},
+                                'category_representatives': {1: [0], 2: [1]},
+                                'range_representatives': {0: []}, 'ranges': {0: []}, 'untouched': [3]}
 
     compare_generalizations(gener, expected_generalizations)
 
@@ -1076,7 +1194,7 @@ def test_minimizer_ndarray_one_hot_multi():
     model.fit(x_train, y_train)
     predictions = model.predict(x_train)
 
-    features = ['0', '1', '2', '3', '4', '5', '6']
+    features = [0, 1, 2, 3, 4, 5, 6]
     QI = [0, 1, 2, 3, 4, 5]
     QI_slices = [[1, 2], [3, 4, 5]]
     target_accuracy = 0.2
@@ -1086,9 +1204,9 @@ def test_minimizer_ndarray_one_hot_multi():
     transformed = gen.transform(dataset=ArrayDataset(x_train))
     gener = gen.generalizations
     expected_generalizations = {'categories':
-                                {'1': [[0, 1]], '2': [[0, 1]], '3': [[0, 1]], '4': [[0, 1]], '5': [[0, 1]]},
-                                'category_representatives': {'1': [0], '2': [1], '3': [0], '4': [1], '5': [0]},
-                                'range_representatives': {'0': []}, 'ranges': {'0': []}, 'untouched': ['6']}
+                                {1: [[0, 1]], 2: [[0, 1]], 3: [[0, 1]], 4: [[0, 1]], 5: [[0, 1]]},
+                                'category_representatives': {1: [0], 2: [1], 3: [0], 4: [1], 5: [0]},
+                                'range_representatives': {0: []}, 'ranges': {0: []}, 'untouched': [6]}
 
     compare_generalizations(gener, expected_generalizations)
 
@@ -1121,7 +1239,7 @@ def test_minimizer_ndarray_one_hot_multi2():
     model.fit(x_train, y_train)
     predictions = model.predict(x_train)
 
-    features = ['0', '1', '2']
+    features = [0, 1, 2]
     QI = [0, 1, 2]
     QI_slices = [[0, 1, 2]]
     target_accuracy = 0.2
@@ -1130,8 +1248,8 @@ def test_minimizer_ndarray_one_hot_multi2():
     gen.fit(dataset=ArrayDataset(x_train, predictions))
     transformed = gen.transform(dataset=ArrayDataset(x_train))
     gener = gen.generalizations
-    expected_generalizations = {'categories': {'0': [[0, 1]], '1': [[0, 1]], '2': [[0, 1]]},
-                                'category_representatives': {'0': [0], '1': [0], '2': [1]}, 'range_representatives': {},
+    expected_generalizations = {'categories': {0: [[0, 1]], 1: [[0, 1]], 2: [[0, 1]]},
+                                'category_representatives': {0: [0], 1: [0], 2: [1]}, 'range_representatives': {},
                                 'ranges': {}, 'untouched': []}
 
     compare_generalizations(gener, expected_generalizations)
@@ -1219,7 +1337,7 @@ def test_keras_model():
     transformed = gen.transform(dataset=ad)
     gener = gen.generalizations
 
-    features = ['0', '1', '2', '3']
+    features = [0, 1, 2, 3]
     check_features(features, gener, transformed, x)
     ncp = gen.ncp.transform_score
     check_ncp(ncp, gener)
